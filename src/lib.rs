@@ -348,16 +348,9 @@ impl<'ctx> Form<'ctx> {
             .zip(self.coeff2.iter())
             .zip(other.coeff2.iter())
         {
-            let lhs_wide = i128::from(lhs);
-            let rhs_wide = i128::from(rhs);
-            *dst = if lhs_wide != 0 && rhs_wide != 0 {
-                lhs_wide
-                    .checked_abs()
-                    .and_then(|a| rhs_wide.checked_abs().and_then(|b| a.checked_add(b)))
-                    .ok_or(Error::Overflow)?
-            } else {
-                lhs_wide.checked_sub(rhs_wide).ok_or(Error::Overflow)?
-            };
+            *dst = i128::from(lhs)
+                .checked_sub(i128::from(rhs))
+                .ok_or(Error::Overflow)?;
         }
         Self::from_wide(self.ctx, mid2, coeff2)
     }
