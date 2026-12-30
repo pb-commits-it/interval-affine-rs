@@ -30,7 +30,7 @@ fn expect_form_ok<'ctx>(res: Result<Form<'ctx>, Error>, context: &str) -> Form<'
 
 #[test]
 fn shared_gap() {
-    // Deliberately omits `z - alias` (R1 FU2) and asserts gap `(lo, hi)` before
+    // Deliberately omits `z - alias` and asserts gap `(lo, hi)` before
     // weights so the diagnostic red revision fails cleanly on gap bounds
     // (`(1, 7)` observed vs `(4, 4)` expected).
     let ctx = Context::new();
@@ -170,7 +170,7 @@ fn verify_strict_parser_rejections() {
         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     );
 
-    // R1 FU3: duplicate JSON keys must be rejected.
+    // Duplicate JSON keys must be rejected.
     assert!(
         parse_json_strict(r#"{"a": 1, "a": 2}"#).is_err(),
         "strict JSON parser must reject duplicate object keys"
@@ -216,7 +216,7 @@ fn verify_strict_parser_rejections() {
     }"#;
     assert!(parse_fixtures_json(extra_field).is_err());
 
-    // Duplicate case ID (R1 FU3).
+    // Duplicate case ID.
     let dup_case = r#"{
         "format": "interval-affine-plan/1",
         "status": "x",
@@ -228,7 +228,7 @@ fn verify_strict_parser_rejections() {
     }"#;
     assert!(parse_fixtures_json(dup_case).is_err());
 
-    // Duplicate bound name (R1 FU3).
+    // Duplicate bound name.
     let dup_bound = r#"{
         "format": "interval-affine-plan/1",
         "status": "x",

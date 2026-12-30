@@ -108,7 +108,7 @@ impl core::error::Error for Error {}
 /// `mid2`, and eight signed doubled slot weights `coeff2` in issuance order.
 /// Reports cannot be converted back into [`Form`] values.
 ///
-/// ```compile_fail,E0277
+/// ```compile_fail,E0308
 /// use interval_affine_rs::{Context, Form};
 ///
 /// let ctx = Context::new();
