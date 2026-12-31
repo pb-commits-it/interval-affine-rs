@@ -65,12 +65,16 @@ pub const MAX_TICK: i64 = 1_000_000_000;
 /// Default source-slot capacity used by [`Context`], [`Form`], and [`Report`].
 pub const DEFAULT_SLOTS: usize = 8;
 
-const MAX_DOUBLED_TICK: i128 = 2 * (MAX_TICK as i128);
+pub(crate) const MAX_DOUBLED_TICK: i128 = 2 * (MAX_TICK as i128);
 
 #[inline]
-fn in_tick_range(value: i64) -> bool {
+pub(crate) fn in_tick_range(value: i64) -> bool {
     (-MAX_TICK..=MAX_TICK).contains(&value)
 }
+
+pub mod nonlinear;
+
+pub use nonlinear::{CondensedForm, CondensedReport};
 
 /// Fallible operation errors returned by [`ContextN`] and [`FormN`]
 /// operations.
@@ -78,6 +82,7 @@ fn in_tick_range(value: i64) -> bool {
 /// Every variant is fieldless. On [`Error::Overflow`], witnessing corner
 /// assignments (when desired for diagnostics) come from an external scalar
 /// corner oracle rather than from this error value.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
     /// An observation endpoint or shift delta fell outside
@@ -95,6 +100,8 @@ pub enum Error {
     /// 1_000_000_000]` (equivalently `|mid2| + sum |coeff2[j]| > 2_000_000_000`),
     /// or a checked integer intermediate failed.
     Overflow,
+    /// A rational denominator was zero or a divisor enclosure contained zero.
+    DivisionByZero,
 }
 
 impl fmt::Display for Error {
@@ -106,6 +113,7 @@ impl fmt::Display for Error {
             Self::ContextMismatch => "binary operands belong to different contexts",
             Self::ScaleRange => "scale gain outside [-1_000_000_000, 1_000_000_000]",
             Self::Overflow => "result exceeds [-1_000_000_000, 1_000_000_000] tick cap",
+            Self::DivisionByZero => "division by zero or divisor enclosure containing zero",
         };
         f.write_str(msg)
     }
@@ -349,6 +357,16 @@ impl<const N: usize> ContextN<N> {
         N.saturating_sub(self.next_slot.get())
     }
 
+    #[inline]
+    pub(crate) fn next_slot_index(&self) -> usize {
+        self.next_slot.get()
+    }
+
+    #[inline]
+    pub(crate) fn commit_next_slot(&self, next: usize) {
+        self.next_slot.set(next);
+    }
+
     /// Creates an exact point form with value `value` without consuming a slot.
     ///
     /// Returns [`Error::InputRange`] if `value` lies outside
@@ -500,7 +518,22 @@ pub struct FormN<'ctx, const N: usize> {
 }
 
 impl<'ctx, const N: usize> FormN<'ctx, N> {
-    fn from_wide(
+    #[inline]
+    pub(crate) fn ctx_ref(&self) -> &'ctx ContextN<N> {
+        self.ctx
+    }
+
+    #[inline]
+    pub(crate) fn mid2_raw(&self) -> i64 {
+        self.mid2
+    }
+
+    #[inline]
+    pub(crate) fn coeff2_raw(&self) -> &[i64; N] {
+        &self.coeff2
+    }
+
+    pub(crate) fn from_wide(
         ctx: &'ctx ContextN<N>,
         mid2_wide: i128,
         coeff2_wide: [i128; N],
@@ -521,6 +554,54 @@ impl<'ctx, const N: usize> FormN<'ctx, N> {
         for (dst, &weight) in coeff2.iter_mut().zip(coeff2_wide.iter()) {
             *dst = i64::try_from(weight).map_err(|_| Error::Overflow)?;
         }
+        Ok(Self { ctx, mid2, coeff2 })
+    }
+
+    pub(crate) fn from_wide_with_error(
+        ctx: &'ctx ContextN<N>,
+        mid2_wide: i128,
+        coeff2_wide: [i128; N],
+        err2_wide: i128,
+    ) -> Result<Self, Error> {
+        if err2_wide < 0 {
+            return Err(Error::Overflow);
+        }
+        let abs_mid = mid2_wide.checked_abs().ok_or(Error::Overflow)?;
+        let mut radius: i128 = 0;
+        for &weight in &coeff2_wide {
+            let abs_weight = weight.checked_abs().ok_or(Error::Overflow)?;
+            radius = radius.checked_add(abs_weight).ok_or(Error::Overflow)?;
+        }
+        let span = abs_mid
+            .checked_add(radius)
+            .ok_or(Error::Overflow)?
+            .checked_add(err2_wide)
+            .ok_or(Error::Overflow)?;
+        if span > MAX_DOUBLED_TICK {
+            return Err(Error::Overflow);
+        }
+
+        let mid2 = i64::try_from(mid2_wide).map_err(|_| Error::Overflow)?;
+        let mut coeff2 = [0i64; N];
+        for (dst, &weight) in coeff2.iter_mut().zip(coeff2_wide.iter()) {
+            *dst = i64::try_from(weight).map_err(|_| Error::Overflow)?;
+        }
+        let err2 = i64::try_from(err2_wide).map_err(|_| Error::Overflow)?;
+
+        if err2 == 0 {
+            return Ok(Self { ctx, mid2, coeff2 });
+        }
+
+        let slot = ctx.next_slot_index();
+        if slot >= N {
+            return Err(Error::Exhausted);
+        }
+        let next = slot.checked_add(1).ok_or(Error::Exhausted)?;
+        if coeff2[slot] != 0 {
+            return Err(Error::Overflow);
+        }
+        coeff2[slot] = err2;
+        ctx.commit_next_slot(next);
         Ok(Self { ctx, mid2, coeff2 })
     }
 
