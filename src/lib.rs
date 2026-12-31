@@ -72,8 +72,13 @@ pub(crate) fn in_tick_range(value: i64) -> bool {
     (-MAX_TICK..=MAX_TICK).contains(&value)
 }
 
+pub mod hybrid;
 pub mod nonlinear;
 
+pub use hybrid::{
+    check_joint_bounds, CondensedMarginReport, Feasibility, Interval, JointFeasibility,
+    MarginReport, SlotRestriction, TightenedBounds,
+};
 pub use nonlinear::{CondensedForm, CondensedReport};
 
 /// Fallible operation errors returned by [`ContextN`] and [`FormN`]
