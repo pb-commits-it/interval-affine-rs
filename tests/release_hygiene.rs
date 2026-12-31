@@ -4,17 +4,20 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const EXPECTED_FIXTURES_BYTES: usize = 5_525;
+const EXPECTED_MSRV: &str = "1.89.0";
 
-const PUBLIC_TEXT_FILES: &[&str] = &[
+const REQUIRED_ROOT_FILES: &[&str] = &["Cargo.toml", "Cargo.lock", "LICENSE", "README.md"];
+const PUBLIC_ROOT_DIRS: &[&str] = &["src", "tests", "benches", "scripts"];
+const STRICT_TOP_LEVEL_ALLOWLIST: &[&str] = &[
     "Cargo.toml",
     "Cargo.lock",
-    "src/lib.rs",
-    "tests/contract.rs",
-    "tests/release_hygiene.rs",
-    "tests/support/mod.rs",
-    "tests/data/fixtures.json",
     "LICENSE",
     "README.md",
+    "src",
+    "tests",
+    "benches",
+    "docs",
+    "scripts",
 ];
 
 fn manifest_dir() -> PathBuf {
@@ -27,6 +30,7 @@ fn read_ascii_lf_text(path: &Path, label: &str) -> String {
         !raw.starts_with(b"\xEF\xBB\xBF"),
         "{label} must not start with a UTF-8 BOM"
     );
+    assert!(!raw.contains(&0), "{label} must not contain NUL bytes");
     assert!(
         !raw.contains(&b'\r'),
         "{label} must use LF line endings only"
@@ -37,6 +41,79 @@ fn read_ascii_lf_text(path: &Path, label: &str) -> String {
         "{label} must end with a trailing newline"
     );
     String::from_utf8(raw).unwrap_or_else(|err| panic!("{label} must be valid UTF-8: {err}"))
+}
+
+fn parse_manifest_rust_version(manifest: &str) -> Option<String> {
+    for line in manifest.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("rust-version") {
+            let rest = rest.trim_start();
+            if let Some(rest) = rest.strip_prefix('=') {
+                let value = rest.trim();
+                if let Some(inner) = value.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                    return Some(inner.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn collect_files_recursive(dir: &Path, root: &Path, out: &mut Vec<PathBuf>) {
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
+        .unwrap_or_else(|err| panic!("failed to list {}: {err}", dir.display()))
+        .map(|entry| entry.expect("read_dir entry").path())
+        .collect();
+    entries.sort();
+
+    for path in entries {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name == ".git" || name == "target" {
+            continue;
+        }
+        if path.is_dir() {
+            collect_files_recursive(&path, root, out);
+        } else if path.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .expect("path must be inside workspace root")
+                .to_path_buf();
+            out.push(rel);
+        }
+    }
+}
+
+fn collect_public_text_files(root: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for &rel in REQUIRED_ROOT_FILES {
+        files.push(PathBuf::from(rel));
+    }
+    for &dir_name in PUBLIC_ROOT_DIRS {
+        let dir = root.join(dir_name);
+        if dir.is_dir() {
+            collect_files_recursive(&dir, root, &mut files);
+        }
+    }
+    let docs_dir = root.join("docs");
+    if docs_dir.is_dir() {
+        let mut docs_entries: Vec<PathBuf> = fs::read_dir(&docs_dir)
+            .expect("list docs directory")
+            .map(|entry| entry.expect("docs entry").path())
+            .collect();
+        docs_entries.sort();
+        for path in docs_entries {
+            if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("svg") {
+                let rel = path
+                    .strip_prefix(root)
+                    .expect("svg must be inside root")
+                    .to_path_buf();
+                files.push(rel);
+            }
+        }
+    }
+    files
 }
 
 fn is_word_byte(byte: u8) -> bool {
@@ -128,6 +205,11 @@ fn license_file_and_manifest_match() {
             .any(|line| line.trim() == "publish = false"),
         "Cargo.toml must keep publish = false"
     );
+    assert_eq!(
+        parse_manifest_rust_version(&manifest).as_deref(),
+        Some(EXPECTED_MSRV),
+        "Cargo.toml rust-version must equal {EXPECTED_MSRV}"
+    );
 }
 
 #[test]
@@ -146,7 +228,7 @@ fn readme_present_and_consistent() {
         "Report",
         "Error",
         "MIT",
-        "1.100.1",
+        EXPECTED_MSRV,
         "publish = false",
     ] {
         assert!(
@@ -191,23 +273,44 @@ fn no_github_workflows_and_license_coexists_with_fixtures() {
         package_count, 1,
         "Cargo.lock must contain only the root crate package"
     );
+
+    if std::env::var_os("INTERVAL_AFFINE_STRICT_TREE").is_some() {
+        let mut unexpected = Vec::new();
+        for entry in fs::read_dir(&root).expect("list workspace root") {
+            let entry = entry.expect("workspace root entry");
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str == ".git" || name_str == "target" {
+                continue;
+            }
+            if !STRICT_TOP_LEVEL_ALLOWLIST.contains(&name_str.as_ref()) {
+                unexpected.push(name_str.into_owned());
+            }
+        }
+        assert!(
+            unexpected.is_empty(),
+            "unexpected top-level entries under INTERVAL_AFFINE_STRICT_TREE: {unexpected:?}"
+        );
+    }
 }
 
 #[test]
 fn no_opaque_review_round_tags_in_public_files() {
     let root = manifest_dir();
+    let files = collect_public_text_files(&root);
     let mut hits = Vec::new();
     let mut missing = Vec::new();
 
-    for &rel_path in PUBLIC_TEXT_FILES {
-        let full_path = root.join(rel_path);
+    for rel_path in files {
+        let full_path = root.join(&rel_path);
+        let label = rel_path.to_string_lossy().into_owned();
         if !full_path.is_file() {
-            missing.push(rel_path);
+            missing.push(label);
             continue;
         }
-        let text = read_ascii_lf_text(&full_path, rel_path);
+        let text = read_ascii_lf_text(&full_path, &label);
         for (line_no, tag) in find_opaque_review_round_tags(&text) {
-            hits.push((rel_path, line_no, tag));
+            hits.push((label.clone(), line_no, tag));
         }
     }
 

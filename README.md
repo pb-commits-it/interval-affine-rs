@@ -88,7 +88,7 @@ assert_eq!(fresh_gap.coeff2, [-3, 3, 0, 0, 0, 0, 0, 0]);
 ## Toolchain and offline verification
 
 - Edition: `2021`
-- Minimum supported Rust version (`rust-version`): `1.100.1`
+- Minimum supported Rust version (`rust-version`): `1.89.0`
 - Crate publication: `publish = false` in `Cargo.toml` (not published to crates.io)
 
 Run the offline verification suite with:
