@@ -224,7 +224,9 @@ impl Interval {
         if !in_tick_range(scale) {
             return Err(Error::ScaleRange);
         }
-        if denom.lo <= 0 && denom.hi >= 0 {
+        let strictly_pos = denom.lo > 0 && denom.hi > 0;
+        let strictly_neg = denom.lo < 0 && denom.hi < 0;
+        if !(strictly_pos || strictly_neg) {
             return Err(Error::DivisionByZero);
         }
         if scale == 0 {
@@ -269,21 +271,39 @@ impl Interval {
     }
 }
 
-impl<const N: usize> From<ReportN<N>> for Interval {
-    fn from(rep: ReportN<N>) -> Self {
-        Self {
-            lo: rep.lo,
-            hi: rep.hi,
-        }
+fn normalize_interval(raw_lo: i64, raw_hi: i64) -> Interval {
+    let (ordered_lo, ordered_hi) = if raw_lo <= raw_hi {
+        (raw_lo, raw_hi)
+    } else {
+        (raw_hi, raw_lo)
+    };
+    Interval {
+        lo: ordered_lo.clamp(-MAX_TICK, MAX_TICK),
+        hi: ordered_hi.clamp(-MAX_TICK, MAX_TICK),
     }
 }
 
+/// Converts a detached [`ReportN`] into a bounded [`Interval`].
+///
+/// Endpoints are normalized by ordering `(min, max)` and clamping both bounds
+/// to `[-1_000_000_000, 1_000_000_000]`, preserving the [`Interval`] invariant
+/// even if a caller manually constructed a report with reversed or out-of-range
+/// fields. This normalization is a no-op for every library-produced report.
+impl<const N: usize> From<ReportN<N>> for Interval {
+    fn from(rep: ReportN<N>) -> Self {
+        normalize_interval(rep.lo, rep.hi)
+    }
+}
+
+/// Converts a detached [`CondensedReport`] into a bounded [`Interval`].
+///
+/// Endpoints are normalized by ordering `(min, max)` and clamping both bounds
+/// to `[-1_000_000_000, 1_000_000_000]`, preserving the [`Interval`] invariant
+/// even if a caller manually constructed a report with reversed or out-of-range
+/// fields. This normalization is a no-op for every library-produced report.
 impl<const N: usize> From<CondensedReport<N>> for Interval {
     fn from(rep: CondensedReport<N>) -> Self {
-        Self {
-            lo: rep.lo,
-            hi: rep.hi,
-        }
+        normalize_interval(rep.lo, rep.hi)
     }
 }
 

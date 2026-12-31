@@ -416,6 +416,15 @@ impl<const K: usize> CalibrationChain<K> {
     ///
     /// Each [`CalibrationStage::AffineTransfer`] performs single-pass fused
     /// gain-and-offset rounding with truncation-toward-zero slot weights.
+    ///
+    /// Unlike single-step operations and [`Self::apply_fused`], multi-stage
+    /// sequential evaluation is not slot-atomic on error: if an earlier
+    /// rational stage allocates a rounding residual slot and a later stage
+    /// returns [`Error::Overflow`] or [`Error::Exhausted`], the earlier slot
+    /// remains consumed in the owning [`crate::ContextN`]. Because each stage
+    /// rounds immediately, `apply_form` can still succeed on long chains of
+    /// large coprime denominators where [`Self::apply_fused`] overflows `i128`
+    /// while folding the exact composite rational.
     pub fn apply_form<'ctx, const N: usize>(
         &self,
         input: FormN<'ctx, N>,
@@ -451,6 +460,11 @@ impl<const K: usize> CalibrationChain<K> {
     /// Algebraically folds the entire chain in exact `i128` rational form
     /// `(A / B) * x + (C / D)` and rounds **once** into at most one fresh
     /// noise slot.
+    ///
+    /// This method is slot-atomic: on any error, no context slot is consumed.
+    /// Because folding multiplies denominators across stages in exact `i128`,
+    /// long chains of large coprime denominators may return [`Error::Overflow`]
+    /// even when stage-by-stage [`Self::apply_form`] succeeds.
     pub fn apply_fused<'ctx, const N: usize>(
         &self,
         input: FormN<'ctx, N>,
@@ -623,6 +637,12 @@ impl<'ctx, const N: usize> DifferentialReading<'ctx, N> {
     ///
     /// If the naive interval evaluation overflows while the correlated affine
     /// path succeeds, returns `Ok` with `comparison: None`.
+    ///
+    /// This multi-step helper is not slot-atomic across channels on error: if
+    /// the left channel allocates a rounding residual slot and the right
+    /// channel or final subtraction returns [`Error::Overflow`] or
+    /// [`Error::Exhausted`], the left channel's slot remains consumed in the
+    /// owning [`crate::ContextN`].
     pub fn compute_with_chain<const K: usize>(
         left_raw: &FormN<'ctx, N>,
         right_raw: &FormN<'ctx, N>,

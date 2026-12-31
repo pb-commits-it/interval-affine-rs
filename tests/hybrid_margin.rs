@@ -1,8 +1,9 @@
 #![forbid(unsafe_code)]
 
 use interval_affine_rs::{
-    check_joint_bounds, Context, ContextN, Error, Feasibility, Interval, JointFeasibility,
-    SlotRestriction, MAX_TICK,
+    check_joint_bounds, CalibrationChain, CalibrationStage, CondensedReport, Context, ContextN,
+    Error, Feasibility, Interval, JointFeasibility, RatioReading, ReportN, SlotRestriction,
+    MAX_TICK,
 };
 
 fn eval_corner<const N: usize>(mid2: i64, coeff2: &[i64; N], corner: &[i8; N]) -> i64 {
@@ -258,7 +259,7 @@ fn margin_solver_corner_witnesses_interior_peaks_and_correlation() {
     assert_eq!(m_corr.feasibility, Feasibility::DefinitelySatisfied);
     assert_eq!(m_corr.worst_case_margin, 3);
     assert_eq!(m_uncorr.feasibility, Feasibility::PossiblySatisfied);
-    assert!(m_uncorr.worst_case_margin < 0);
+    assert_eq!(m_uncorr.worst_case_margin, -97);
 
     // Large difference up to 2_000_000_000 does not return spurious Overflow.
     let big_ctx = ContextN::<2>::new();
@@ -322,6 +323,22 @@ fn joint_bounds_and_slot_domain_restriction() {
             secondary: Some(1),
         }
     );
+
+    // Touching constraints sharing a single feasible boundary point must NOT be declared infeasible.
+    let touching_diff = check_joint_bounds(&[
+        (x, Interval::new(0, 5).expect("0..5")),
+        (x, Interval::new(5, 10).expect("5..10")),
+    ])
+    .expect("touching diff");
+    assert_eq!(touching_diff, JointFeasibility::Indeterminate);
+
+    let neg_for_sum = x.neg(); // [-10, 0]; feasible at x = 5, neg_for_sum = -5 (sum == 0).
+    let touching_sum = check_joint_bounds(&[
+        (x, Interval::new(5, 10).expect("5..10")),
+        (neg_for_sum, Interval::new(-5, 0).expect("-5..0")),
+    ])
+    .expect("touching sum");
+    assert_eq!(touching_sum, JointFeasibility::Indeterminate);
 
     // Correlated readings a = r - z, b = s - z with mutually inconsistent windows.
     let z = ctx.observe(0, 20).expect("z");
@@ -410,4 +427,104 @@ fn joint_bounds_and_slot_domain_restriction() {
         pt.slot_domain_restriction(Interval::new(0, 10).expect("0..10")),
         None
     );
+}
+
+#[test]
+fn forged_reports_normalize_safely_across_all_interval_consumers() {
+    let forged_cases: &[(i64, i64, i64, i64)] = &[
+        (0, -3, -3, 0),
+        (3, 0, 0, 3),
+        (5, -5, -5, 5),
+        (-1, 0, -1, 0),
+        (0, 0, 0, 0),
+        (i64::MIN, i64::MAX, -MAX_TICK, MAX_TICK),
+        (i64::MAX, i64::MIN, -MAX_TICK, MAX_TICK),
+    ];
+
+    let valid = Interval::new(1, 5).expect("1..5");
+    let chain = CalibrationChain::<2>::try_from_slice(&[
+        CalibrationStage::GainRational { num: 3, den: 4 },
+        CalibrationStage::OffsetTicks(2),
+    ])
+    .expect("chain");
+
+    for &(raw_lo, raw_hi, exp_lo, exp_hi) in forged_cases {
+        let from_rep = Interval::from(ReportN::<8> {
+            lo: raw_lo,
+            hi: raw_hi,
+            mid2: 0,
+            coeff2: [0; 8],
+        });
+        let from_cond = Interval::from(CondensedReport::<8> {
+            lo: raw_lo,
+            hi: raw_hi,
+            mid2: 0,
+            coeff2: [0; 8],
+            err2: 0,
+        });
+
+        for iv in [from_rep, from_cond] {
+            assert!(
+                -MAX_TICK <= iv.lo() && iv.lo() <= iv.hi() && iv.hi() <= MAX_TICK,
+                "normalized interval out of invariant: {iv:?}"
+            );
+            assert_eq!((iv.lo(), iv.hi()), (exp_lo, exp_hi));
+
+            // Query and set methods.
+            let _ = iv.width();
+            let _ = iv.contains(0);
+            let _ = iv.contains_interval(valid);
+            let _ = iv.intersect(valid);
+            let _ = iv.hull(valid);
+
+            // Arithmetic methods, including zero-containing forged divisors.
+            let _ = iv.add(valid);
+            let _ = iv.sub(valid);
+            let _ = iv.scale(2);
+            let _ = iv.scale(-2);
+            let _ = iv.mul(valid);
+            let _ = iv.square();
+            let _ = iv.scale_rational(3, 4);
+            let _ = iv.scale_rational(3, -4);
+            assert_eq!(valid.div(iv).err(), Some(Error::DivisionByZero));
+            assert_eq!(valid.scaled_div(iv, 10).err(), Some(Error::DivisionByZero));
+            assert_eq!(valid.scaled_div(iv, 0).err(), Some(Error::DivisionByZero));
+            let _ = iv.div(valid);
+            let _ = iv.scaled_div(valid, 10);
+
+            // CalibrationChain::apply_interval.
+            let _ = chain.apply_interval(iv);
+
+            // FormN, CondensedForm, margin, tightening, restriction, joint, observe, audit, ratio.
+            let ctx = Context::new();
+            let form = ctx.observe(1, 4).expect("form");
+            let form2 = ctx.observe(2, 6).expect("form2");
+            let cond = form.into_condensed().square().expect("cond sq");
+
+            let _ = form.check_within(iv);
+            let _ = cond.check_within(iv);
+
+            let tb_f = form.tighten_with(iv);
+            let _ = tb_f.is_consistent();
+            let _ = tb_f.width_saved_vs_reference();
+            let _ = tb_f.width_saved_vs_affine();
+            let _ = tb_f.tightening_ratio_ppm();
+
+            let tb_c = cond.tighten_with(iv);
+            let _ = tb_c.is_consistent();
+            let _ = tb_c.width_saved_vs_reference();
+            let _ = tb_c.width_saved_vs_affine();
+            let _ = tb_c.tightening_ratio_ppm();
+
+            let _ = form.slot_domain_restriction(iv);
+            let _ = check_joint_bounds(&[(form, iv), (form2, valid)]);
+
+            let obs = ctx
+                .observe_interval(iv)
+                .expect("normalized interval must observe without error");
+            let _ = chain.audit_with_spec(form, iv);
+            let z = ctx.constant(0).expect("zero");
+            let _ = RatioReading::compute(&form, &obs, &z, 100);
+        }
+    }
 }

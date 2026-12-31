@@ -7,7 +7,10 @@ sensor-calibration arithmetic in Rust.
 
 `interval_affine_rs` is a `#![no_std]` and `#![forbid(unsafe_code)]` Rust library
 with zero external dependencies. It performs no heap allocation, no recursion,
-no floating-point arithmetic, and no I/O.
+no floating-point arithmetic, and no I/O. Arithmetic operations construct
+fixed-size `[i128; N]` value temporaries on the stack (`16 * N` bytes each, or
+`4 KiB` per temporary at `N = 256`), so small embedded stacks should choose `N`
+accordingly.
 
 Each `ContextN<const N>` (aliased as `Context = ContextN<8>`) owns a namespace
 of up to `N` independent nonpoint observations. Each nonpoint observation

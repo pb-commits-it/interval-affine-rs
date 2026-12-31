@@ -455,7 +455,8 @@ fn exhaustive_small_box_nonlinear_soundness() {
     assert_eq!(point_count, 7);
 
     let grid: [i128; 3] = [-1, 0, 1];
-    let skipped_samples: usize = 0;
+    // Zero-skip holds by construction: every operation below is unwrapped with `.expect(...)`
+    // and `Rat` falls back automatically from `i128` to arbitrary-precision `BigInt`/`BigUint`.
     let mut mul_ok: usize = 0;
     let mut square_ok: usize = 0;
     let mut scale_rational_ok: usize = 0;
@@ -632,7 +633,6 @@ fn exhaustive_small_box_nonlinear_soundness() {
         }
     }
 
-    assert_eq!(skipped_samples, 0);
     assert_eq!(mul_ok, 784);
     assert_eq!(square_ok, 28);
     assert_eq!(scale_rational_ok, 1_960);
@@ -671,17 +671,35 @@ enum DagOp {
 #[derive(Default)]
 struct McCounters {
     total_enclosure_checks: usize,
-    skipped_samples: usize,
     mul_ok: usize,
     square_ok: usize,
     scale_rational_ok: usize,
     scaled_affine_div_ok: usize,
     apply_fused_ok: usize,
     condensed_ops_ok: usize,
+    cond_scale_neg_ok: usize,
     hybrid_checks: usize,
+    joint_checks: usize,
+    joint_infeasible_count: usize,
     definitely_satisfied_count: usize,
     possibly_satisfied_count: usize,
     definitely_violated_count: usize,
+}
+
+fn expect_cond_err(err: Error, allow_div_zero: bool, op_name: &str) {
+    match err {
+        Error::Overflow => {}
+        Error::DivisionByZero if allow_div_zero => {}
+        other => panic!("unexpected CondensedForm error in {op_name}: {other:?}"),
+    }
+}
+
+fn expect_form_err(err: Error, allow_div_zero: bool, op_name: &str) {
+    match err {
+        Error::Overflow | Error::Exhausted => {}
+        Error::DivisionByZero if allow_div_zero => {}
+        other => panic!("unexpected FormN error in {op_name}: {other:?}"),
+    }
 }
 
 fn build_random_chain(rng: &mut Rng) -> CalibrationChain<3> {
@@ -759,30 +777,48 @@ fn run_monte_carlo_for_dim<const N: usize>(
                 CondensedForm<'_, N>,
                 Option<Interval>,
             )> = match choice {
-                0 => {
-                    if let Ok(c_res) = conds[a].add(&conds[b]) {
-                        let f_res =
-                            forms[a].and_then(|fa| forms[b].and_then(|fb| fa.add(&fb).ok()));
+                0 => match conds[a].add(&conds[b]) {
+                    Ok(c_res) => {
+                        let f_res = forms[a].and_then(|fa| {
+                            forms[b].and_then(|fb| match fa.add(&fb) {
+                                Ok(v) => Some(v),
+                                Err(e) => {
+                                    expect_form_err(e, false, "add");
+                                    None
+                                }
+                            })
+                        });
                         let i_res =
                             ref_ivs[a].and_then(|ia| ref_ivs[b].and_then(|ib| ia.add(ib).ok()));
                         counters.condensed_ops_ok += 1;
                         Some((DagOp::Add(a, b), f_res, c_res, i_res))
-                    } else {
+                    }
+                    Err(e) => {
+                        expect_cond_err(e, false, "add");
                         None
                     }
-                }
-                1 => {
-                    if let Ok(c_res) = conds[a].sub(&conds[b]) {
-                        let f_res =
-                            forms[a].and_then(|fa| forms[b].and_then(|fb| fa.sub(&fb).ok()));
+                },
+                1 => match conds[a].sub(&conds[b]) {
+                    Ok(c_res) => {
+                        let f_res = forms[a].and_then(|fa| {
+                            forms[b].and_then(|fb| match fa.sub(&fb) {
+                                Ok(v) => Some(v),
+                                Err(e) => {
+                                    expect_form_err(e, false, "sub");
+                                    None
+                                }
+                            })
+                        });
                         let i_res =
                             ref_ivs[a].and_then(|ia| ref_ivs[b].and_then(|ib| ia.sub(ib).ok()));
                         counters.condensed_ops_ok += 1;
                         Some((DagOp::Sub(a, b), f_res, c_res, i_res))
-                    } else {
+                    }
+                    Err(e) => {
+                        expect_cond_err(e, false, "sub");
                         None
                     }
-                }
+                },
                 2 => {
                     let c_res = conds[a].neg();
                     let f_res = forms[a].map(|fa| fa.neg());
@@ -792,61 +828,114 @@ fn run_monte_carlo_for_dim<const N: usize>(
                 }
                 3 => {
                     let delta = rng.range_i64(-20, 20);
-                    if let Ok(c_res) = conds[a].shift(delta) {
-                        let f_res = forms[a].and_then(|fa| fa.shift(delta).ok());
-                        let i_res = ref_ivs[a].and_then(|ia| {
-                            Interval::point(delta).ok().and_then(|d| ia.add(d).ok())
-                        });
-                        counters.condensed_ops_ok += 1;
-                        Some((DagOp::Shift(a, delta), f_res, c_res, i_res))
-                    } else {
-                        None
+                    match conds[a].shift(delta) {
+                        Ok(c_res) => {
+                            let f_res = forms[a].and_then(|fa| match fa.shift(delta) {
+                                Ok(v) => Some(v),
+                                Err(e) => {
+                                    expect_form_err(e, false, "shift");
+                                    None
+                                }
+                            });
+                            let i_res = ref_ivs[a].and_then(|ia| {
+                                Interval::point(delta).ok().and_then(|d| ia.add(d).ok())
+                            });
+                            counters.condensed_ops_ok += 1;
+                            Some((DagOp::Shift(a, delta), f_res, c_res, i_res))
+                        }
+                        Err(e) => {
+                            expect_cond_err(e, false, "shift");
+                            None
+                        }
                     }
                 }
                 4 => {
                     let gain = rng.range_i64(-4, 4);
-                    if let Ok(c_res) = conds[a].scale(gain) {
-                        let f_res = forms[a].and_then(|fa| fa.scale(gain).ok());
-                        let i_res = ref_ivs[a].and_then(|ia| ia.scale(gain).ok());
-                        counters.condensed_ops_ok += 1;
-                        Some((DagOp::Scale(a, gain), f_res, c_res, i_res))
-                    } else {
-                        None
+                    let src_rep = conds[a].report();
+                    match conds[a].scale(gain) {
+                        Ok(c_res) => {
+                            if gain < 0 && src_rep.err2 > 0 {
+                                counters.cond_scale_neg_ok += 1;
+                            }
+                            let f_res = forms[a].and_then(|fa| match fa.scale(gain) {
+                                Ok(v) => Some(v),
+                                Err(e) => {
+                                    expect_form_err(e, false, "scale");
+                                    None
+                                }
+                            });
+                            let i_res = ref_ivs[a].and_then(|ia| ia.scale(gain).ok());
+                            counters.condensed_ops_ok += 1;
+                            Some((DagOp::Scale(a, gain), f_res, c_res, i_res))
+                        }
+                        Err(e) => {
+                            expect_cond_err(e, false, "scale");
+                            // A scale within tick bounds must never spuriously return Overflow.
+                            let max_mag = i128::from(src_rep.lo)
+                                .abs()
+                                .max(i128::from(src_rep.hi).abs());
+                            assert!(
+                                max_mag * i128::from(gain).abs() > i128::from(MAX_TICK),
+                                "spurious CondensedForm::scale Overflow on gain={gain}, rep={src_rep:?}"
+                            );
+                            None
+                        }
                     }
                 }
                 5 => {
                     let g1 = rng.range_i64(-3, 3);
                     let g2 = rng.range_i64(-3, 3);
-                    if let (Ok(t1), Ok(t2)) = (conds[a].scale(g1), conds[b].scale(g2)) {
-                        if let Ok(c_res) = t1.add(&t2) {
-                            let f_res = forms[a].and_then(|fa| {
-                                forms[b].and_then(|fb| ctx.linear_comb(&[(fa, g1), (fb, g2)]).ok())
-                            });
-                            let i_res = ref_ivs[a].and_then(|ia| {
-                                ref_ivs[b].and_then(|ib| {
-                                    ia.scale(g1)
-                                        .and_then(|u| ib.scale(g2).and_then(|v| u.add(v)))
-                                        .ok()
-                                })
-                            });
-                            counters.condensed_ops_ok += 1;
-                            Some((
-                                DagOp::LinearComb(vec![(a, g1), (b, g2)]),
-                                f_res,
-                                c_res,
-                                i_res,
-                            ))
-                        } else {
+                    match (conds[a].scale(g1), conds[b].scale(g2)) {
+                        (Ok(t1), Ok(t2)) => match t1.add(&t2) {
+                            Ok(c_res) => {
+                                let f_res = forms[a].and_then(|fa| {
+                                    forms[b].and_then(|fb| {
+                                        match ctx.linear_comb(&[(fa, g1), (fb, g2)]) {
+                                            Ok(v) => Some(v),
+                                            Err(e) => {
+                                                expect_form_err(e, false, "linear_comb");
+                                                None
+                                            }
+                                        }
+                                    })
+                                });
+                                let i_res = ref_ivs[a].and_then(|ia| {
+                                    ref_ivs[b].and_then(|ib| {
+                                        ia.scale(g1)
+                                            .and_then(|u| ib.scale(g2).and_then(|v| u.add(v)))
+                                            .ok()
+                                    })
+                                });
+                                counters.condensed_ops_ok += 1;
+                                Some((
+                                    DagOp::LinearComb(vec![(a, g1), (b, g2)]),
+                                    f_res,
+                                    c_res,
+                                    i_res,
+                                ))
+                            }
+                            Err(e) => {
+                                expect_cond_err(e, false, "linear_comb add");
+                                None
+                            }
+                        },
+                        (Err(e), _) | (_, Err(e)) => {
+                            expect_cond_err(e, false, "linear_comb scale");
                             None
                         }
-                    } else {
-                        None
                     }
                 }
-                6 => {
-                    if let Ok(c_res) = conds[a].mul(&conds[b]) {
-                        let f_res =
-                            forms[a].and_then(|fa| forms[b].and_then(|fb| fa.mul(&fb).ok()));
+                6 => match conds[a].mul(&conds[b]) {
+                    Ok(c_res) => {
+                        let f_res = forms[a].and_then(|fa| {
+                            forms[b].and_then(|fb| match fa.mul(&fb) {
+                                Ok(v) => Some(v),
+                                Err(e) => {
+                                    expect_form_err(e, false, "mul");
+                                    None
+                                }
+                            })
+                        });
                         if f_res.is_some() {
                             counters.mul_ok += 1;
                         }
@@ -854,39 +943,59 @@ fn run_monte_carlo_for_dim<const N: usize>(
                             ref_ivs[a].and_then(|ia| ref_ivs[b].and_then(|ib| ia.mul(ib).ok()));
                         counters.condensed_ops_ok += 1;
                         Some((DagOp::Mul(a, b), f_res, c_res, i_res))
-                    } else {
+                    }
+                    Err(e) => {
+                        expect_cond_err(e, false, "mul");
                         None
                     }
-                }
-                7 => {
-                    if let Ok(c_res) = conds[a].square() {
-                        let f_res = forms[a].and_then(|fa| fa.square().ok());
+                },
+                7 => match conds[a].square() {
+                    Ok(c_res) => {
+                        let f_res = forms[a].and_then(|fa| match fa.square() {
+                            Ok(v) => Some(v),
+                            Err(e) => {
+                                expect_form_err(e, false, "square");
+                                None
+                            }
+                        });
                         if f_res.is_some() {
                             counters.square_ok += 1;
                         }
                         let i_res = ref_ivs[a].and_then(|ia| ia.square().ok());
                         counters.condensed_ops_ok += 1;
                         Some((DagOp::Square(a), f_res, c_res, i_res))
-                    } else {
+                    }
+                    Err(e) => {
+                        expect_cond_err(e, false, "square");
                         None
                     }
-                }
+                },
                 8 => {
                     let num = rng.range_i64(-9, 9);
                     let mut den = rng.range_i64(-9, 9);
                     if den == 0 {
                         den = 3;
                     }
-                    if let Ok(c_res) = conds[a].scale_rational(num, den) {
-                        let f_res = forms[a].and_then(|fa| fa.scale_rational(num, den).ok());
-                        if f_res.is_some() {
-                            counters.scale_rational_ok += 1;
+                    match conds[a].scale_rational(num, den) {
+                        Ok(c_res) => {
+                            let f_res = forms[a].and_then(|fa| match fa.scale_rational(num, den) {
+                                Ok(v) => Some(v),
+                                Err(e) => {
+                                    expect_form_err(e, false, "scale_rational");
+                                    None
+                                }
+                            });
+                            if f_res.is_some() {
+                                counters.scale_rational_ok += 1;
+                            }
+                            let i_res = ref_ivs[a].and_then(|ia| ia.scale_rational(num, den).ok());
+                            counters.condensed_ops_ok += 1;
+                            Some((DagOp::ScaleRational(a, num, den), f_res, c_res, i_res))
                         }
-                        let i_res = ref_ivs[a].and_then(|ia| ia.scale_rational(num, den).ok());
-                        counters.condensed_ops_ok += 1;
-                        Some((DagOp::ScaleRational(a, num, den), f_res, c_res, i_res))
-                    } else {
-                        None
+                        Err(e) => {
+                            expect_cond_err(e, false, "scale_rational");
+                            None
+                        }
                     }
                 }
                 9 => {
@@ -894,7 +1003,6 @@ fn run_monte_carlo_for_dim<const N: usize>(
                     let mut den_idx = b;
                     let rep_b = conds[den_idx].report();
                     if rep_b.lo <= 0 && rep_b.hi >= 0 {
-                        // Look for any existing non-zero-straddling node.
                         for (idx, cf) in conds.iter().enumerate() {
                             let r = cf.report();
                             if r.hi < 0 || r.lo > 0 {
@@ -906,20 +1014,32 @@ fn run_monte_carlo_for_dim<const N: usize>(
                     let scale = rng.range_i64(-50, 50);
                     let d_rep = conds[den_idx].report();
                     if d_rep.hi < 0 || d_rep.lo > 0 {
-                        if let Ok(c_res) = conds[a].scaled_affine_div(&conds[den_idx], scale) {
-                            let f_res = forms[a].and_then(|fa| {
-                                forms[den_idx].and_then(|fd| fa.scaled_affine_div(&fd, scale).ok())
-                            });
-                            if f_res.is_some() {
-                                counters.scaled_affine_div_ok += 1;
+                        match conds[a].scaled_affine_div(&conds[den_idx], scale) {
+                            Ok(c_res) => {
+                                let f_res = forms[a].and_then(|fa| {
+                                    forms[den_idx].and_then(|fd| {
+                                        match fa.scaled_affine_div(&fd, scale) {
+                                            Ok(v) => Some(v),
+                                            Err(e) => {
+                                                expect_form_err(e, true, "scaled_affine_div");
+                                                None
+                                            }
+                                        }
+                                    })
+                                });
+                                if f_res.is_some() {
+                                    counters.scaled_affine_div_ok += 1;
+                                }
+                                let i_res = ref_ivs[a].and_then(|ia| {
+                                    ref_ivs[den_idx].and_then(|id| ia.scaled_div(id, scale).ok())
+                                });
+                                counters.condensed_ops_ok += 1;
+                                Some((DagOp::ScaledDiv(a, den_idx, scale), f_res, c_res, i_res))
                             }
-                            let i_res = ref_ivs[a].and_then(|ia| {
-                                ref_ivs[den_idx].and_then(|id| ia.scaled_div(id, scale).ok())
-                            });
-                            counters.condensed_ops_ok += 1;
-                            Some((DagOp::ScaledDiv(a, den_idx, scale), f_res, c_res, i_res))
-                        } else {
-                            None
+                            Err(e) => {
+                                expect_cond_err(e, false, "scaled_affine_div");
+                                None
+                            }
                         }
                     } else {
                         None
@@ -927,16 +1047,26 @@ fn run_monte_carlo_for_dim<const N: usize>(
                 }
                 _ => {
                     let chain = build_random_chain(rng);
-                    if let Ok(c_res) = chain.apply_condensed(conds[a]) {
-                        let f_res = forms[a].and_then(|fa| chain.apply_fused(fa).ok());
-                        if f_res.is_some() {
-                            counters.apply_fused_ok += 1;
+                    match chain.apply_condensed(conds[a]) {
+                        Ok(c_res) => {
+                            let f_res = forms[a].and_then(|fa| match chain.apply_fused(fa) {
+                                Ok(v) => Some(v),
+                                Err(e) => {
+                                    expect_form_err(e, false, "apply_fused");
+                                    None
+                                }
+                            });
+                            if f_res.is_some() {
+                                counters.apply_fused_ok += 1;
+                            }
+                            let i_res = ref_ivs[a].and_then(|ia| chain.apply_interval(ia).ok());
+                            counters.condensed_ops_ok += 1;
+                            Some((DagOp::ChainFused(a, chain), f_res, c_res, i_res))
                         }
-                        let i_res = ref_ivs[a].and_then(|ia| chain.apply_interval(ia).ok());
-                        counters.condensed_ops_ok += 1;
-                        Some((DagOp::ChainFused(a, chain), f_res, c_res, i_res))
-                    } else {
-                        None
+                        Err(e) => {
+                            expect_cond_err(e, false, "apply_condensed");
+                            None
+                        }
                     }
                 }
             };
@@ -995,7 +1125,32 @@ fn run_monte_carlo_for_dim<const N: usize>(
             }
         }
 
-        // Sample corners and interior rational points and verify EVERY node with zero skips.
+        // Prepare one pairwise joint-bounds check across two live FormN nodes when available.
+        let mut live_spec_nodes: Vec<usize> = Vec::new();
+        for (idx, item) in node_specs.iter().enumerate() {
+            if item.is_some() {
+                live_spec_nodes.push(idx);
+            }
+        }
+        let joint_pair: Option<(usize, Interval, usize, Interval, JointFeasibility)> =
+            if live_spec_nodes.len() >= 2 {
+                let i_idx = live_spec_nodes[rng.range_usize(live_spec_nodes.len())];
+                let k_idx = live_spec_nodes[rng.range_usize(live_spec_nodes.len())];
+                let fi = forms[i_idx].expect("live form i");
+                let fk = forms[k_idx].expect("live form k");
+                let si = node_specs[i_idx].expect("spec i").0;
+                let sk = node_specs[k_idx].expect("spec k").0;
+                let jv = check_joint_bounds(&[(fi, si), (fk, sk)]).expect("same-ctx joint check");
+                counters.joint_checks += 1;
+                if matches!(jv, JointFeasibility::DefinitelyInfeasible { .. }) {
+                    counters.joint_infeasible_count += 1;
+                }
+                Some((i_idx, si, k_idx, sk, jv))
+            } else {
+                None
+            };
+
+        // Sample corners and interior rational points and verify EVERY node (zero-skip by construction).
         for sample_idx in 0..samples_per_dag {
             let mut e_vals: Vec<(i128, i128)> = Vec::with_capacity(input_slots);
             for _ in 0..input_slots {
@@ -1090,6 +1245,23 @@ fn run_monte_carlo_for_dim<const N: usize>(
 
                 exact_vals.push(exact);
             }
+
+            if let Some((i_idx, si, k_idx, sk, jv)) = joint_pair {
+                let sat_i = exact_vals[i_idx].is_within(si.lo(), si.hi());
+                let sat_k = exact_vals[k_idx].is_within(sk.lo(), sk.hi());
+                match jv {
+                    JointFeasibility::DefinitelyFeasible => {
+                        assert!(sat_i && sat_k, "DefinitelyFeasible violated by sample");
+                    }
+                    JointFeasibility::DefinitelyInfeasible { .. } => {
+                        assert!(
+                            !(sat_i && sat_k),
+                            "DefinitelyInfeasible violated by jointly feasible sample"
+                        );
+                    }
+                    JointFeasibility::Indeterminate => {}
+                }
+            }
         }
     }
 }
@@ -1104,7 +1276,6 @@ fn monte_carlo_dag_soundness_form_and_condensed() {
     run_monte_carlo_for_dim::<8>(&mut rng, 300, 3, 16, 16, &mut counters);
     run_monte_carlo_for_dim::<16>(&mut rng, 650, 4, 22, 16, &mut counters);
 
-    assert_eq!(counters.skipped_samples, 0);
     assert!(
         counters.total_enclosure_checks >= 250_000,
         "total_enclosure_checks={} < 250_000",
@@ -1141,10 +1312,21 @@ fn monte_carlo_dag_soundness_form_and_condensed() {
         counters.condensed_ops_ok
     );
     assert!(
+        counters.cond_scale_neg_ok >= 100,
+        "cond_scale_neg_ok={} < 100",
+        counters.cond_scale_neg_ok
+    );
+    assert!(
         counters.hybrid_checks >= 1_000,
         "hybrid_checks={} < 1_000",
         counters.hybrid_checks
     );
+    assert!(
+        counters.joint_checks >= 500,
+        "joint_checks={} < 500",
+        counters.joint_checks
+    );
+    assert!(counters.joint_infeasible_count >= 1);
     assert!(counters.definitely_satisfied_count >= 1);
     assert!(counters.possibly_satisfied_count >= 1);
     assert!(counters.definitely_violated_count >= 1);
@@ -1156,7 +1338,7 @@ fn monte_carlo_dag_soundness_form_and_condensed() {
 
 #[test]
 fn adversarial_extreme_bounds_overflow_parity_and_atomicity() {
-    let skipped_samples: usize = 0;
+    // Zero-skip holds by construction via `.expect(...)` and arbitrary-precision `Rat` fallback.
     let mut extreme_div_checks: usize = 0;
     let mut parity_checks: usize = 0;
     let mut error_atomicity_checks: usize = 0;
@@ -1313,7 +1495,6 @@ fn adversarial_extreme_bounds_overflow_parity_and_atomicity() {
         error_atomicity_checks += 1;
     }
 
-    assert_eq!(skipped_samples, 0);
     assert_eq!(extreme_div_checks, 36);
     assert_eq!(parity_checks, 16);
     assert_eq!(error_atomicity_checks, 7);

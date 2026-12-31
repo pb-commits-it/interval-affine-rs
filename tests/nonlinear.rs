@@ -302,4 +302,19 @@ fn condensed_form_long_nonlinear_chain_sub_soundness_and_roundtrip() {
     assert!(pe_scaled.hi >= -((-pe_rep.hi * 3).div_euclid(2)));
     let pe_sq = pure_err.square().expect("pure_err^2").report();
     assert!(pe_sq.lo <= 0 && pe_sq.hi >= pe_rep.hi * pe_rep.hi);
+
+    // Direct negative-gain scaling on a CondensedForm with err2 > 0 must succeed with exact outward bounds.
+    let sx_rep = sx.report();
+    assert!(sx_rep.err2 > 0);
+    let neg_scaled = sx
+        .scale(-2)
+        .expect("negative integer gain on CondensedForm with err2 > 0 must succeed");
+    let ns_rep = neg_scaled.report();
+    assert_eq!(ns_rep.err2, sx_rep.err2 * 2);
+    assert_eq!(ns_rep.lo, -2 * sx_rep.hi);
+    assert_eq!(ns_rep.hi, -2 * sx_rep.lo);
+    for v in 1i64..=4 {
+        let exact = -2 * v * v;
+        assert!(ns_rep.lo <= exact && exact <= ns_rep.hi);
+    }
 }
