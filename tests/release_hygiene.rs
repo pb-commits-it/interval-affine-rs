@@ -5,6 +5,10 @@ use std::path::{Path, PathBuf};
 
 const EXPECTED_FIXTURES_BYTES: usize = 5_525;
 const EXPECTED_MSRV: &str = "1.89.0";
+const EXPECTED_SVG_PLATES: &[&str] = &[
+    "docs/correlation-tightening.svg",
+    "docs/nonlinear-hybrid-tightening.svg",
+];
 
 const REQUIRED_ROOT_FILES: &[&str] = &["Cargo.toml", "Cargo.lock", "LICENSE", "README.md"];
 const PUBLIC_ROOT_DIRS: &[&str] = &["src", "tests", "benches", "scripts"];
@@ -162,6 +166,33 @@ fn find_opaque_review_round_tags(text: &str) -> Vec<(usize, String)> {
     hits
 }
 
+fn has_inline_event_handler(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    while i + 3 < len {
+        let at_word_start = i == 0 || !is_word_byte(bytes[i - 1]);
+        if at_word_start
+            && bytes[i].eq_ignore_ascii_case(&b'o')
+            && bytes[i + 1].eq_ignore_ascii_case(&b'n')
+            && bytes[i + 2].is_ascii_alphabetic()
+        {
+            let mut p = i + 3;
+            while p < len && bytes[p].is_ascii_alphabetic() {
+                p += 1;
+            }
+            while p < len && matches!(bytes[p], b' ' | b'\t') {
+                p += 1;
+            }
+            if p < len && bytes[p] == b'=' {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 #[test]
 fn license_file_and_manifest_match() {
     let root = manifest_dir();
@@ -223,13 +254,27 @@ fn readme_present_and_consistent() {
         "interval_affine_rs",
         "#![no_std]",
         "#![forbid(unsafe_code)]",
-        "Context",
-        "Form",
-        "Report",
+        "ContextN",
+        "FormN",
+        "ReportN",
+        "CondensedForm",
+        "Interval",
+        "TightenedBounds",
+        "is_consistent",
+        "MarginReport",
+        "CalibrationChain",
+        "DifferentialReading",
+        "RatioReading",
         "Error",
+        "DivisionByZero",
+        "#[non_exhaustive]",
         "MIT",
         EXPECTED_MSRV,
         "publish = false",
+        "docs/correlation-tightening.svg",
+        "docs/nonlinear-hybrid-tightening.svg",
+        "./scripts/verify.sh",
+        "./scripts/security.sh",
     ] {
         assert!(
             readme.contains(required),
@@ -346,4 +391,33 @@ fn opaque_tag_scanner_boundaries() {
 
     let lowercase: String = ['R', '9', ' ', 'a', 'b', '4'].into_iter().collect();
     assert!(find_opaque_review_round_tags(&lowercase).is_empty());
+}
+
+#[test]
+fn svg_plates_pure_ascii_and_self_contained() {
+    let root = manifest_dir();
+    for &rel in EXPECTED_SVG_PLATES {
+        let full = root.join(rel);
+        assert!(full.is_file(), "expected SVG plate missing: {rel}");
+        let text = read_ascii_lf_text(&full, rel);
+        let lower = text.to_ascii_lowercase();
+        assert!(lower.contains("<svg"), "{rel} must open an <svg> element");
+        assert!(lower.contains("</svg>"), "{rel} must close </svg>");
+        for forbidden in ["<script", "javascript:", "@import", "xlink:href", "href="] {
+            assert!(
+                !lower.contains(forbidden),
+                "{rel} must not contain forbidden SVG token {forbidden}"
+            );
+        }
+        assert!(
+            !has_inline_event_handler(&text),
+            "{rel} must not contain inline event handler attributes"
+        );
+        let without_xmlns = text.replace("xmlns=\"http://www.w3.org/2000/svg\"", "");
+        let lower_clean = without_xmlns.to_ascii_lowercase();
+        assert!(
+            !lower_clean.contains("http://") && !lower_clean.contains("https://"),
+            "{rel} must not contain external URLs outside the standard SVG xmlns"
+        );
+    }
 }
